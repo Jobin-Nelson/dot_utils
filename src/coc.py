@@ -135,7 +135,7 @@ def td2str(t: timedelta) -> str:
         parts.append(f'{hours}h')
     if minutes > 0:
         parts.append(f'{minutes}m')
-    return ', '.join(parts) if parts else '0 minutes'
+    return ' '.join(parts) if parts else '0m'
 
 
 def parse_timedelta(time_str: str) -> timedelta:
