@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
-#
-# ██╗     ███████╗███████╗████████╗ ██████╗ ██████╗ ██████╗ ███████╗
-# ██║     ██╔════╝██╔════╝╚══██╔══╝██╔════╝██╔═══██╗██╔══██╗██╔════╝
-# ██║     █████╗  █████╗     ██║   ██║     ██║   ██║██║  ██║█████╗
-# ██║     ██╔══╝  ██╔══╝     ██║   ██║     ██║   ██║██║  ██║██╔══╝
-# ███████╗███████╗███████╗   ██║   ╚██████╗╚██████╔╝██████╔╝███████╗
-# ╚══════╝╚══════╝╚══════╝   ╚═╝    ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝
-#
+
+# █░░ █▀▀ █▀▀ ▀█▀ █▀▀ █▀█ █▀▄ █▀▀
+# █▄▄ ██▄ ██▄ ░█░ █▄▄ █▄█ █▄▀ ██▄
 
 """This program sets up everything for the daily leetcode problems"""
 
@@ -86,15 +81,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def open_browser(daily_qn_link: str) -> None:
-    # if running WSL launch windows chrome
+    # if running WSL launch windows browser
     if platform.release().endswith('microsoft-standard-WSL2'):
         chrome_executable = Path(
             '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe'
         )
-        if not chrome_executable.exists():
-            return
-        subprocess.run([str(chrome_executable), daily_qn_link])
-        return
+        firefox_executable = Path('/mnt/c/Program Files/Mozilla Firefox/firefox.exe')
+        edge_executable = Path(
+            '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+        )
+        if chrome_executable.exists():
+            browser = chrome_executable
+        elif firefox_executable.exists():
+            browser = firefox_executable
+        else:
+            browser = edge_executable
+        webbrowser.register(
+            browser.name,
+            None,
+            webbrowser.GenericBrowser(str(browser)),
+            preferred=True,
+        )
     webbrowser.open(daily_qn_link)
 
 
