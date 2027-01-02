@@ -25,6 +25,9 @@ from typing import Sequence
 # Boost per hour
 BUILD_BOOST = 10
 LAB_BOOST = 24
+STUDY_SOUP_BOOST = 4
+BUILDER_BITE_BOOST = 2
+
 BOOST_DURATION = 60
 
 # TIME FORMAT
@@ -42,6 +45,11 @@ TIMEDELTA_REGEX = re.compile(
 # ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
 
+class ExitCode(IntEnum):
+    PARSE_FAILED = auto()
+    INCOMPATIBLE_BOOST = auto()
+
+
 class UpgradeType(StrEnum):
     BUILD = auto()
     LAB = auto()
@@ -52,7 +60,7 @@ class Boost:
     value: int
     duration: timedelta = timedelta(minutes=BOOST_DURATION)
 
-    def __add__(self, other: Boost) -> Boost:
+    def __add__(self, other: 'Boost') -> 'Boost':
         if self.value != other.value:
             bail(
                 'ERROR: Cannot add boosts with different values',
@@ -63,40 +71,62 @@ class Boost:
     def get_boosted_time(self) -> timedelta:
         return self.duration * self.value
 
-    def __mul__(self, x: int) -> Boost:
+    def __mul__(self, x: int) -> 'Boost':
         return Boost(self.value, self.duration * x)
 
 
 @dataclass
 class Upgrade:
     time_left: timedelta
+    boosted_time: timedelta = timedelta(0)
 
-    def max_boost_time(self, boost: Boost) -> Upgrade:
-        return Upgrade(self.time_left / boost.value)
+    def __add__(self, other: 'Upgrade') -> 'Upgrade':
+        return Upgrade(
+            self.time_left + other.time_left, self.boosted_time + other.boosted_time
+        )
+
+    def max_boost_time(self, boost: Boost) -> 'Upgrade':
+        if self.time_left <= timedelta(0):
+            return Upgrade(timedelta(0), self.boosted_time)
+        # Real-world time needed to finish the remaining upgrade under continuous boost
+        return Upgrade(
+            timedelta(0),
+            self.boosted_time + (self.time_left / boost.value),
+        )
 
     def boosts_required(self, boost: Boost) -> int:
-        task_time = self.time_left
+        if self.time_left <= timedelta(0):
+            return 0
         boosted_time = boost.get_boosted_time()
-        n, res = divmod(task_time, boosted_time)
+        if boosted_time <= timedelta(0):
+            return 0
+        n, res = divmod(self.time_left, boosted_time)
         return n + (1 if res.total_seconds() > 0 else 0)
 
-    def apply_boost(self, boost: Boost) -> Upgrade:
+    def apply_boost(self, boost: Boost) -> 'Upgrade':
+        if self.time_left <= timedelta(0) or boost.duration <= timedelta(0):
+            return Upgrade(max(self.time_left, timedelta(0)), self.boosted_time)
+
         return (
             self.max_boost_time(boost)
             if self.is_covered_by_boost(boost)
-            else Upgrade(self.time_left - boost.get_boosted_time() + boost.duration)
+            else Upgrade(
+                self.time_left - boost.get_boosted_time(),
+                self.boosted_time + boost.duration,
+            )
         )
 
-    def rem_upgrade(self, boost: Boost) -> Upgrade:
-        return Upgrade(max(self.time_left - boost.get_boosted_time(), timedelta(0)))
+    def get_time_left(self) -> timedelta:
+        return max(self.time_left + self.boosted_time, timedelta(0))
+
+    def rem_upgrade(self, boost: Boost) -> 'Upgrade':
+        return Upgrade(
+            max(self.time_left - boost.get_boosted_time(), timedelta(0)),
+            self.boosted_time + boost.duration,
+        )
 
     def is_covered_by_boost(self, boost: Boost) -> bool:
         return boost.get_boosted_time() >= self.time_left
-
-
-class ExitCode(IntEnum):
-    PARSE_FAILED = auto()
-    INCOMPATIBLE_BOOST = auto()
 
 
 # ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -107,14 +137,6 @@ class ExitCode(IntEnum):
 def bail(message: str, code: ExitCode):
     print(message, file=sys.stderr)
     raise SystemExit(code.value)
-
-
-def get_boost_value(upgrade_type: UpgradeType) -> int:
-    match upgrade_type:
-        case UpgradeType.BUILD:
-            return BUILD_BOOST
-        case UpgradeType.LAB:
-            return LAB_BOOST
 
 
 def dt2str(t: datetime) -> str:
@@ -139,11 +161,14 @@ def td2str(t: timedelta) -> str:
 
 
 def parse_timedelta(time_str: str) -> timedelta:
-    parts = TIMEDELTA_REGEX.match(time_str.strip().lower())
+    cleaned = time_str.strip().lower()
+    if not cleaned:
+        bail('ERROR: Unable to parse time', ExitCode.PARSE_FAILED)
+    parts = TIMEDELTA_REGEX.fullmatch(cleaned)
     if not parts:
         bail('ERROR: Unable to parse time', ExitCode.PARSE_FAILED)
 
-    time_params = {k: int(v) for k, v in parts.groupdict().items() if v}  # pyright: ignore[reportOptionalMemberAccess]
+    time_params = {k: int(v) for k, v in parts.groupdict().items() if v}
     return timedelta(**time_params)
 
 
@@ -153,36 +178,43 @@ def parse_timedelta(time_str: str) -> timedelta:
 
 
 def upgrade_times(upgrade_type: UpgradeType, args: argparse.Namespace) -> None:
-    boost_value = get_boost_value(upgrade_type)
+    match upgrade_type:
+        case UpgradeType.BUILD:
+            boost = Boost(BUILD_BOOST)
+            rem_snack = Boost(BUILDER_BITE_BOOST, args.bite)
+        case UpgradeType.LAB:
+            boost = Boost(LAB_BOOST)
+            rem_snack = Boost(STUDY_SOUP_BOOST, args.soup)
 
     now = datetime.now()
 
     upgrade = Upgrade(args.time_left)
-    rem_boost = Boost(boost_value, args.boost)
-    boost = Boost(boost_value)
-    rem_upgrade = upgrade.rem_upgrade(rem_boost)
+    rem_boost = Boost(boost.value, args.boost)
 
-    rem_boost_time_left = upgrade.apply_boost(rem_boost).time_left
-    boosted_time_left = upgrade.apply_boost((boost * args.number) + rem_boost).time_left
-    max_boosted_time_left = upgrade.max_boost_time(boost).time_left
-    max_boosts_required = rem_upgrade.boosts_required(boost)
+    # Apply already-running boosts and magic snacks first
+    upgrade_after_rem_boost = upgrade.apply_boost(rem_boost).apply_boost(rem_snack)
+    # Apply N additional potions
+    upgrade_after_n_boost = upgrade_after_rem_boost.apply_boost(boost * args.number)
+    # Apply enough potions to cover the remaining upgrade completely
+    upgrade_after_max_boost = upgrade_after_rem_boost.max_boost_time(boost)
+    max_boosts_needed = upgrade_after_rem_boost.boosts_required(boost)
 
     # Headers
     print()
     print('      DATETIME          | BOOST | REM TIME')
     print('      --------          | ----- | --------')
 
-    # Time left without boost
+    # Time left without additional boost
     print(
-        f'{dt2str(now + rem_boost_time_left)} |   0   | {td2str(rem_boost_time_left)}'
+        f'{dt2str(now + upgrade_after_rem_boost.get_time_left())} |   0   | {td2str(upgrade_after_rem_boost.get_time_left())}'
     )
     # Time left with n boost
     print(
-        f'{dt2str(now + boosted_time_left)} |  {args.number:2}   | {td2str(boosted_time_left)}'
+        f'{dt2str(now + upgrade_after_n_boost.get_time_left())} |  {args.number:2}   | {td2str(upgrade_after_n_boost.get_time_left())}'
     )
     # Time left with max boost
     print(
-        f'{dt2str(now + max_boosted_time_left)} |  {max_boosts_required:2}   | {td2str(max_boosted_time_left)}'
+        f'{dt2str(now + upgrade_after_max_boost.get_time_left())} |  {max_boosts_needed:2}   | {td2str(upgrade_after_max_boost.get_time_left())}'
     )
 
 
@@ -221,7 +253,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         '--boost',
         type=parse_timedelta,
         default=timedelta(0),
-        help='boost left',
+        help='builder boost left',
+    )
+    build.add_argument(
+        '--bite',
+        type=parse_timedelta,
+        default=timedelta(0),
+        help='builder bite boost left',
     )
     build.set_defaults(func=build_times)
 
@@ -246,7 +284,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         '--boost',
         type=parse_timedelta,
         default=timedelta(0),
-        help='boost left',
+        help='research boost left',
+    )
+    lab.add_argument(
+        '-s',
+        '--soup',
+        type=parse_timedelta,
+        default=timedelta(0),
+        help='soup boost left',
     )
     lab.set_defaults(func=lab_times)
 
@@ -273,64 +318,113 @@ class TestTimeParse(unittest.TestCase):
         expected = timedelta(hours=3, minutes=10)
         self.assertEqual(expected, parse_timedelta(t))
 
+    def test_invalid_inputs_exit(self):
+        for invalid in ['', '   ', 'invalid', '3h10x', '-5h']:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(SystemExit) as cm:
+                    parse_timedelta(invalid)
+                self.assertEqual(ExitCode.PARSE_FAILED.value, cm.exception.code)
+
 
 class TestBoost(unittest.TestCase):
     def test_build_boost(self):
+        # 10h upgrade covered by 1 builder potion (10x for 1h = 10h progress) -> finishes in 1h
         time_left = timedelta(hours=10)
         upgrade = Upgrade(time_left)
         boost = Boost(BUILD_BOOST)
         expected = timedelta(hours=1)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
     def test_lab_boost(self):
+        # 24h upgrade covered by 1 research potion (24x for 1h = 24h progress) -> finishes in 1h
         time_left = timedelta(hours=24)
         upgrade = Upgrade(time_left)
         boost = Boost(LAB_BOOST)
         expected = timedelta(hours=1)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
     def test_build_boost_with_minutes(self):
+        # 12h 23m - 10h progress = 2h 23m unboosted + 1h boosted = 3h 23m total
         time_left = timedelta(hours=12, minutes=23)
         upgrade = Upgrade(time_left)
         boost = Boost(BUILD_BOOST)
         expected = timedelta(hours=3, minutes=23)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
     def test_lab_boost_with_minutes(self):
+        # 44h 23m - 24h progress = 20h 23m unboosted + 1h boosted = 21h 23m total
         time_left = timedelta(days=1, hours=20, minutes=23)
         upgrade = Upgrade(time_left)
         boost = Boost(LAB_BOOST)
         expected = timedelta(hours=21, minutes=23)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
     def test_build_boost_with_boost_left(self):
+        # 15h 23m - 15h progress (1.5h at 10x) = 23m unboosted + 1h 30m boosted = 1h 53m total
         time_left = timedelta(hours=15, minutes=23)
         upgrade = Upgrade(time_left)
         boost = Boost(BUILD_BOOST) + Boost(BUILD_BOOST, timedelta(minutes=30))
         expected = timedelta(hours=1, minutes=53)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
     def test_build_boost_with_no_boost_left(self):
+        # 5h upgrade fully covered by 1.5h boost (15h capacity) -> finishes in 30m real time
         time_left = timedelta(hours=5)
         upgrade = Upgrade(time_left)
         boost = Boost(BUILD_BOOST) + Boost(BUILD_BOOST, timedelta(minutes=30))
         expected = timedelta(minutes=30)
 
-        self.assertEqual(expected, upgrade.apply_boost(boost).time_left)
+        self.assertEqual(expected, upgrade.apply_boost(boost).get_time_left())
 
-    def test_max_boost_required(self):
+    def test_max_boost_time_multi_boost(self):
+        # 25h upgrade under continuous 10x boost takes 2h 30m real time and requires 3 potions
+        time_left = timedelta(hours=25)
+        upgrade = Upgrade(time_left)
+        boost = Boost(BUILD_BOOST)
+
+        self.assertEqual(
+            timedelta(hours=2, minutes=30),
+            upgrade.max_boost_time(boost).get_time_left(),
+        )
+        self.assertEqual(3, upgrade.boosts_required(boost))
+
+    def test_max_boost_required_already_covered(self):
+        # 8h upgrade with 50m of 10x boost (8h 20m capacity) needs 0 additional potions
         time_left = timedelta(hours=8)
         upgrade = Upgrade(time_left)
-        boost = Boost(BUILD_BOOST, timedelta(minutes=50))
-        rem_upgrade = upgrade.rem_upgrade(boost)
-        expected = 0
+        active_boost = Boost(BUILD_BOOST, timedelta(minutes=50))
+        after_active = upgrade.apply_boost(active_boost)
 
-        self.assertEqual(expected, rem_upgrade.boosts_required(boost))
+        self.assertEqual(0, after_active.boosts_required(Boost(BUILD_BOOST)))
+        self.assertEqual(
+            timedelta(minutes=48),
+            after_active.max_boost_time(Boost(BUILD_BOOST)).get_time_left(),
+        )
+
+    def test_soup_boost_with_research_potion(self):
+        # 5h lab upgrade with 1h Study Soup (4x = 4h progress) leaves 1h -> requires 1 Research Potion (24x)
+        time_left = timedelta(hours=5)
+        upgrade = Upgrade(time_left)
+        soup = Boost(STUDY_SOUP_BOOST, timedelta(hours=1))
+        lab_potion = Boost(LAB_BOOST)
+
+        after_soup = upgrade.apply_boost(soup)
+        self.assertEqual(1, after_soup.boosts_required(lab_potion))
+        # 1h real time for soup + (1h / 24 = 2.5m) real time for potion = 1h 2m 30s
+        self.assertEqual(
+            timedelta(hours=1, minutes=2, seconds=30),
+            after_soup.max_boost_time(lab_potion).get_time_left(),
+        )
+
+    def test_incompatible_boost_addition(self):
+        with self.assertRaises(SystemExit) as cm:
+            _ = Boost(BUILD_BOOST) + Boost(LAB_BOOST)
+        self.assertEqual(ExitCode.INCOMPATIBLE_BOOST.value, cm.exception.code)
 
 
 if __name__ == '__main__':
